@@ -1,0 +1,1234 @@
+---
+title: "What Makes a Hit? Analysing and Predicting Spotify Song Popularity"
+subtitle: "Exploratory, statistical and predictive analysis of Spotify tracks"
+author: "Nitish Singh"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    df_print: paged
+  pdf_document:
+    toc: true
+    number_sections: true
+    fig_caption: true
+    latex_engine: xelatex
+mainfont: Times New Roman
+fontsize: 11pt
+geometry: a4paper, margin=2.5cm
+subparagraph: true
+header-includes: |
+  ```{=latex}
+  \usepackage{float}
+  \floatplacement{figure}{H}
+  \floatplacement{table}{H}
+  \usepackage{setspace}
+  \onehalfspacing
+  \usepackage{titlesec}
+  \titleformat{\section}{\normalfont\fontsize{14}{17}\selectfont\bfseries}{\thesection}{1em}{}
+  \titleformat{\subsection}{\normalfont\fontsize{12}{15}\selectfont\bfseries}{\thesubsection}{1em}{}
+  \titleformat{\subsubsection}{\normalfont\fontsize{11}{13}\selectfont\bfseries}{\thesubsubsection}{1em}{}
+  \titlespacing*{\section}{0pt}{18pt}{8pt}
+  \titlespacing*{\subsection}{0pt}{14pt}{6pt}
+  \titlespacing*{\subsubsection}{0pt}{12pt}{6pt}
+  \usepackage{array}
+  \newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+  \newcolumntype{R}[1]{>{\raggedleft\arraybackslash}p{#1}}
+  \usepackage{graphicx}
+  \newsavebox{\gridbox}
+  \newenvironment{fitwidth}{\begin{lrbox}{\gridbox}}{\end{lrbox}\ifdim\wd\gridbox>\linewidth\resizebox{\linewidth}{!}{\usebox{\gridbox}}\else\usebox{\gridbox}\fi}
+  \renewcommand{\arraystretch}{1.3}
+  \usepackage{caption}
+  \captionsetup{font=small, labelfont=bf, skip=6pt}
+  \usepackage{fvextra}
+  \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines, breakanywhere, commandchars=\\\{\}, fontsize=\footnotesize, baselinestretch=1}
+  \renewcommand{\contentsname}{Contents}
+  \clubpenalty=10000
+  \widowpenalty=10000
+  ```
+---
+
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = TRUE,
+                      fig.align = "center", fig.pos = "H")
+knitr::opts_knit$set(root.dir = "..")
+library(dplyr)     # data manipulation
+library(ggplot2)   # plots
+library(corrplot)  # correlation heatmaps
+library(car)       # vif()
+library(sandwich)  # vcovCL(): artist-clustered standard errors
+library(lmtest)    # coeftest(), waldtest()
+library(lme4)      # lmer(): random-intercept model for the artist share
+library(splines)   # ns(): natural spline
+library(glmnet)    # ridge and lasso
+library(MASS)      # lda(), qda()
+library(pROC)      # ROC curves and AUC
+
+# Figure colours
+blue   <- "#2a78d6"
+orange <- "#eb6834"
+grey   <- "#8a8a85"
+heat_colours <- colorRampPalette(c("#2a78d6", "#f0efec", "#e34948"))(200)
+
+theme_set(theme_minimal(base_size = 10) +
+            theme(panel.grid.minor = element_blank(),
+                  plot.title = element_text(face = "bold"),
+                  legend.position = "bottom"))
+
+# Format p-values for tables
+show_p <- function(p) ifelse(p < 0.001, "<0.001", sprintf("%.3f", p))
+
+# Bordered tables in the PDF (plain kable tables elsewhere)
+grid_kable <- function(x, ..., col_spec = NULL, font_size = "\\small") {
+  if (!knitr::is_latex_output()) return(knitr::kable(x, ...))
+  lines <- strsplit(knitr::kable(x, format = "latex", booktabs = FALSE, ...), "\n")[[1]]
+  start <- grep("^\\\\begin\\{tabular\\}", lines)
+  if (is.null(col_spec)) {
+    spec <- sub("^\\\\begin\\{tabular\\}(\\[t\\])?\\{(.*)\\}$", "\\2", lines[start])
+    col_spec <- paste0("|", paste(strsplit(gsub("|", "", spec, fixed = TRUE), "")[[1]],
+                                  collapse = "|"), "|")
+  }
+  header <- start + 2                                   # header row
+  cells <- strsplit(sub("\\\\\\\\$", "", lines[header]), " & ", fixed = TRUE)[[1]]
+  lines[header] <- paste0(paste0("\\textbf{", cells, "}", collapse = " & "), "\\\\")
+  lines[start] <- paste0("\\begin{fitwidth}\n\\begin{tabular}{",
+                         col_spec, "}")
+  end <- grep("^\\\\end\\{tabular\\}", lines)
+  lines[end] <- "\\end{tabular}\n\\end{fitwidth}"
+  lines[lines == "\\centering"] <- paste0("\\centering", font_size)
+  structure(paste(lines, collapse = "\n"), format = "latex", class = "knitr_kable")
+}
+```
+
+```{r load-data}
+# Load both files and check the 28,356 distinct tracks
+train_raw <- read.csv("data/spotify_train.csv")
+valid_raw <- read.csv("data/spotify_validation.csv")
+stopifnot(length(unique(c(train_raw$track_id, valid_raw$track_id))) == 28356)
+
+# Check for missing values and the hit definition
+predictors <- c("danceability", "energy", "valence", "loudness", "acousticness",
+                "instrumentalness", "speechiness", "liveness", "tempo", "duration_ms",
+                "key", "mode", "playlist_genre", "playlist_subgenre", "release_year")
+stopifnot(sum(is.na(train_raw[, predictors])) == 0,
+          sum(is.na(valid_raw[, predictors])) == 0,
+          all(train_raw$hit == (train_raw$track_popularity >= 70)),
+          all(valid_raw$hit == (valid_raw$track_popularity >= 70)))
+
+# Cleaning applied to both files
+clean_data <- function(d) {
+  # Remove the failed audio analysis (tempo 0)
+  d <- d[d$tempo > 0, ]
+  d$playlist_genre    <- relevel(factor(d$playlist_genre), ref = "pop")
+  d$playlist_subgenre <- factor(d$playlist_subgenre)
+  d$key               <- factor(d$key, levels = 0:11)    # key as a category
+  d$duration_min      <- d$duration_ms / 60000
+  # Tracks with no artist name get their own ID
+  no_artist <- is.na(d$track_artist) | d$track_artist == ""
+  d$artist_id <- ifelse(no_artist, d$track_id, d$track_artist)
+  d
+}
+train <- clean_data(train_raw)
+valid <- clean_data(valid_raw)
+valid$playlist_subgenre <- factor(valid$playlist_subgenre,
+                                  levels = levels(train$playlist_subgenre))
+stopifnot(nrow(train) == 22700, nrow(valid) == 5655)
+```
+
+```{r artist-tools}
+# Artist-grouped CV folds
+make_folds <- function(artist, K = 10, seed = 2026) {
+  set.seed(seed)
+  artists <- unique(artist)
+  artist_fold <- sample(rep(1:K, length.out = length(artists)))
+  artist_fold[match(artist, artists)]
+}
+
+# Artist-level bootstrap for hit shares (Session 4)
+boot_hit_ci <- function(group_list, B = 2000, seed = 2026) {
+  set.seed(seed)
+  # artists kept in file order for reproducibility
+  rows_by_artist <- split(seq_len(nrow(train)),
+                          factor(train$artist_id, levels = unique(train$artist_id)))
+  boot <- lapply(group_list, function(g) matrix(NA, B, length(unique(g))))
+  for (b in 1:B) {
+    picked <- sample(length(rows_by_artist), replace = TRUE)
+    rows <- unlist(rows_by_artist[picked], use.names = FALSE)
+    for (j in seq_along(group_list)) {
+      g <- group_list[[j]]
+      boot[[j]][b, ] <- tapply(train$hit[rows], factor(g[rows], levels = sort(unique(g))), mean)
+    }
+  }
+  stopifnot(!anyNA(unlist(boot)))
+  # 95% percentile interval for each group
+  lapply(seq_along(group_list), function(j)
+    data.frame(group = sort(unique(group_list[[j]])),
+               lower = apply(boot[[j]], 2, quantile, 0.025),
+               upper = apply(boot[[j]], 2, quantile, 0.975)))
+}
+```
+
+# Introduction
+
+Why do some tracks become far more popular than others, and can a label tell in advance? This report studies 28,356 Spotify tracks collected from genre playlists around the start of 2020 (TidyTuesday, 2020). It asks how far a track's sound, genre and release year explain its popularity score (0–100), and how well they identify hits, defined as a score of 70 or more (9% of tracks). The training and validation files are split by artist, so every model is judged on tracks by artists it has never seen. The methods follow James *et al.* (2021, chapters 3–6).
+
+# Exploratory Data Analysis
+
+## Popularity and Hit Patterns
+
+```{r tab1}
+# Summarise tracks, hits and popularity by genre
+by_genre <- train %>%
+  group_by(Genre = playlist_genre) %>%
+  summarise(Tracks     = n(),
+            Hits       = sum(hit),
+            Hit_share  = 100 * mean(hit),
+            Mean_pop   = mean(track_popularity),
+            SD_pop     = sd(track_popularity),
+            Zero_share = 100 * mean(track_popularity == 0)) %>%
+  arrange(desc(Mean_pop))
+
+overall <- train %>%
+  summarise(Genre = "All tracks", Tracks = n(), Hits = sum(hit),
+            Hit_share = 100 * mean(hit), Mean_pop = mean(track_popularity),
+            SD_pop = sd(track_popularity), Zero_share = 100 * mean(track_popularity == 0))
+
+table1 <- rbind(as.data.frame(by_genre), as.data.frame(overall))
+grid_kable(table1, digits = 1,
+             col.names = c("Genre", "Tracks", "Hits", "Hit share (%)", "Mean popularity",
+                           "SD popularity", "Popularity = 0 (%)"),
+             caption = "Tracks, hits and popularity by genre (training file)")
+```
+
+The cleaned training file has 22,700 tracks (9.3% hits); mean popularity is 39.3 (SD 23.7), highest in pop, lowest in EDM, with a spike at zero in every genre (Table 1; Figure 1a).
+
+```{r fig1, fig.cap = "Popularity by genre (diamond = mean); hits and zero scores by release period.", fig.show = "hold", out.width = "49%", fig.width = 3.8, fig.height = 3}
+# Compare popularity across genres
+ggplot(train, aes(x = reorder(playlist_genre, track_popularity, FUN = mean),
+                  y = track_popularity)) +
+  geom_boxplot(fill = "#cde2fb", colour = blue, outlier.size = 0.3, outlier.alpha = 0.3) +
+  stat_summary(fun = mean, geom = "point", shape = 23, fill = "white") +
+  coord_flip() +
+  labs(title = "(a) Popularity by playlist genre", x = NULL, y = "Track popularity (0-100)")
+
+# Hit share and zero share by release period
+train$period <- cut(train$release_year,
+                    breaks = c(1956, 1999, 2009, 2014, 2016, 2017, 2018, 2019, 2020),
+                    labels = c("<2000", "2000-09", "2010-14", "2015-16",
+                               "2017", "2018", "2019", "2020"))
+by_period <- train %>%
+  group_by(period) %>%
+  summarise(n = n(), hit_share = mean(hit), zero_share = mean(track_popularity == 0))
+by_period$label <- paste0(by_period$period, " (", format(by_period$n, big.mark = ",", trim = TRUE), ")")
+
+period_long <- rbind(data.frame(label = by_period$label, measure = "Hit share",
+                                share = by_period$hit_share),
+                     data.frame(label = by_period$label, measure = "Popularity = 0",
+                                share = by_period$zero_share))
+period_long$label <- factor(period_long$label, levels = by_period$label)
+
+ggplot(period_long, aes(x = label, y = share, fill = measure)) +
+  geom_col(position = position_dodge(width = 0.75), width = 0.7) +
+  scale_fill_manual(values = c("Hit share" = blue, "Popularity = 0" = orange)) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(title = "(b) Hits and zero scores by release period",
+       x = "Album release period (number of tracks)", y = "Share of tracks", fill = NULL) +
+  theme(axis.text.x = element_text(size = 7, angle = 40, hjust = 1))
+
+# Share of zero-score tracks released before 2019
+zero_old_share <- mean(train$release_year[train$track_popularity == 0] < 2019)
+```
+
+Zeros belong mainly to older releases (19% of 2000–2014 releases, 0.4% of 2019's; Figure 1b). Hit shares are U-shaped across periods, perhaps because well-loved old tracks survive.
+
+```{r fig2-data}
+# Share of hits in groups of each numeric feature
+features <- c("danceability", "energy", "valence", "loudness", "acousticness",
+              "instrumentalness", "speechiness", "liveness", "tempo", "duration_min")
+nice_names <- c("Danceability", "Energy", "Valence", "Loudness (dB)", "Acousticness",
+                "Instrumentalness", "Speechiness", "Liveness", "Tempo (BPM)", "Duration (min)")
+
+# Deciles; value bands for instrumentalness (many zeros)
+groups <- list()
+for (f in features) {
+  if (f == "instrumentalness") {
+    groups[[f]] <- as.integer(cut(train[[f]], breaks = c(-Inf, 0, 0.001, 0.1, 0.5, Inf)))
+  } else {
+    groups[[f]] <- ntile(train[[f]], 10)
+  }
+}
+groups[["subgenre"]] <- as.character(train$playlist_subgenre)
+
+# Artist-level bootstrap intervals for every group (2,000 resamples)
+boot_ci <- boot_hit_ci(groups)
+names(boot_ci) <- names(groups)
+
+profile <- data.frame()
+for (f in features) {
+  one <- data.frame(value = train[[f]], hit = train$hit, group = groups[[f]]) %>%
+    group_by(group) %>%
+    summarise(x = median(value), n = n(), p = mean(hit))
+  one <- merge(one, boot_ci[[f]], by = "group")
+  one$se_binomial <- sqrt(one$p * (1 - one$p) / one$n)   # assumes independent tracks
+  one$feature <- f
+  profile <- rbind(profile, one)
+}
+profile$feature <- factor(profile$feature, levels = features, labels = nice_names)
+
+# Bootstrap vs binomial interval width
+width_ratio <- median((profile$upper - profile$lower) / (2 * 1.96 * profile$se_binomial))
+```
+
+```{r fig2, fig.cap = "Hit share by feature decile (instrumentalness: five bands), with 95\\% artist-bootstrap intervals; dashed line: overall share.", fig.width = 7, fig.height = 3.4}
+ggplot(profile, aes(x = x, y = p)) +
+  geom_hline(yintercept = mean(train$hit), linetype = "dashed", colour = grey) +
+  geom_ribbon(aes(ymin = lower, ymax = upper), fill = "#cde2fb") +
+  geom_line(colour = blue) +
+  geom_point(colour = blue, size = 1) +
+  facet_wrap(~ feature, scales = "free_x", ncol = 5) +
+  scale_y_continuous(labels = scales::percent, limits = c(0, NA)) +
+  labs(x = "Feature value (median of each group)", y = "Share of hits") +
+  theme_minimal(base_size = 8)
+```
+
+```{r key-mode}
+# Chi-squared tests and Cramer's V with hit
+cramers_v <- function(tab) {
+  chi <- chisq.test(tab, correct = FALSE)
+  c(V = unname(sqrt(chi$statistic / (sum(tab) * (min(dim(tab)) - 1)))),
+    p = chi$p.value, min_expected = min(chi$expected))
+}
+assoc <- rbind(key      = cramers_v(table(train$key, train$hit)),
+               mode     = cramers_v(table(train$mode, train$hit)),
+               subgenre = cramers_v(table(train$playlist_subgenre, train$hit)))
+# Expected counts above 5
+stopifnot(min(assoc[, "min_expected"]) > 5)
+```
+
+Instrumentalness shows the clearest audio gradient: 13.1% of tracks with none are hits, against 1.3% above 0.5 (Figure 2). Hits are rarer at very high energy and near 128 BPM, both typical of EDM. Key and mode barely matter (Cramér's V 0.03 and 0.02), unlike subgenre (0.28), whose hit shares span 0.3% to 33.6% (Figure A1).
+
+```{r artist-icc}
+# Between-artist share of variance (random-intercept model)
+ri_model <- lmer(track_popularity ~ 1 + (1 | artist_id), data = train)
+vc <- as.data.frame(VarCorr(ri_model))
+icc <- vc$vcov[1] / sum(vc$vcov)
+```
+
+```{r tab2}
+# Data problems in the raw files and their treatment
+skewness <- function(x) mean(((x - mean(x)) / sd(x))^3)
+describe_problems <- function(d) {
+  artist_n <- table(d$track_artist)
+  c(format(c(sum(d$track_popularity == 0), sum(d$tempo == 0), sum(d$loudness < -20),
+             sum(d$duration_ms < 60000), sum(d$instrumentalness == 0)),
+           big.mark = ",", trim = TRUE),
+    paste(sprintf("%.1f", sapply(d[, c("speechiness", "liveness", "acousticness")], skewness)),
+          collapse = ", "),
+    sum(d$track_artist == ""),
+    format(sum(artist_n[artist_n >= 10]), big.mark = ","))
+}
+table2 <- data.frame(
+  Issue = c("Popularity exactly 0", "Tempo 0 (failed analysis)", "Loudness below -20 dB",
+            "Duration under 1 minute", "Instrumentalness exactly 0",
+            "Skewness: speechiness, liveness, acousticness", "Blank artist name",
+            "Tracks by artists with 10+ tracks"),
+  Train = describe_problems(train_raw),
+  Validation = describe_problems(valid_raw),
+  Treatment = c("Excluded in Parts 2--3; non-hits in Parts 4--5",
+                "Removed (danceability also 0; 4 seconds long)",
+                "Kept: genuine quiet recordings",
+                "Kept: short interludes",
+                "Kept; value bands in Figure 2",
+                "Kept; rank correlations and decile plots",
+                "Each treated as a separate artist",
+                "Artist-level resampling and clustered errors"))
+grid_kable(table2, col_spec = "|L{5cm}|r|r|L{6.2cm}|",
+             col.names = c("Issue", "Train (raw)", "Validation (raw)", "Treatment"),
+             caption = "Data problems and treatment, counted in the raw files. The failed track also scores 0, so the cleaned training file has 2,093 zero scores. The source-reported row counts (22,702 and 5,656) include each file's header line.")
+```
+
+The main problem in Table 2 is dependence: a random-intercept model places 28% of popularity's variance between artists, so Figure 2's intervals resample artists (a median 1.2 times wider than binomial ones) and later tests are artist-clustered.
+
+## Relationships Among Predictors
+
+```{r fig3, fig.cap = "(a) Spearman correlations. (b) Genre means of standardised features; brackets: percentage of variance explained by genre / subgenre.", fig.show = "hold", out.width = "80%", fig.width = 6.5, fig.height = 4.6}
+numeric_vars <- c("danceability", "energy", "valence", "loudness", "acousticness",
+                  "instrumentalness", "speechiness", "liveness", "tempo",
+                  "duration_min", "release_year")
+nice_vars <- c("Danceability", "Energy", "Valence", "Loudness", "Acousticness",
+               "Instrumentalness", "Speechiness", "Liveness", "Tempo",
+               "Duration", "Release year")
+
+# Spearman correlation (skewed features)
+cor_matrix <- cor(train[, numeric_vars], method = "spearman")
+dimnames(cor_matrix) <- list(nice_vars, nice_vars)
+corrplot(cor_matrix, method = "color", type = "lower", diag = FALSE, col = heat_colours,
+         addCoef.col = "black", number.cex = 0.7, number.digits = 2,
+         tl.col = "black", tl.cex = 0.8, tl.srt = 45,
+         title = "(a) Spearman correlations", mar = c(0, 0, 1.5, 0))
+
+# Share of each variable's variance explained by genre and by subgenre (R-squared)
+genre_r2 <- sapply(numeric_vars, function(v)
+  c(genre    = summary(lm(train[[v]] ~ train$playlist_genre))$r.squared,
+    subgenre = summary(lm(train[[v]] ~ train$playlist_subgenre))$r.squared))
+
+# Genre profiles: mean of each standardised feature by genre
+scaled <- as.data.frame(scale(train[, numeric_vars]))
+genre_profile <- aggregate(scaled, by = list(genre = train$playlist_genre), FUN = mean)
+genre_matrix <- as.matrix(genre_profile[, -1])
+r2_labels <- paste0(nice_vars, " (", round(100 * genre_r2["genre", ]), "/",
+                    round(100 * genre_r2["subgenre", ]), ")")
+dimnames(genre_matrix) <- list(as.character(genre_profile$genre), r2_labels)
+corrplot(genre_matrix, is.corr = FALSE, method = "color", col = heat_colours,
+         col.lim = c(-1.2, 1.2), addCoef.col = "black", number.cex = 0.7,
+         number.digits = 1, tl.col = "black", tl.cex = 0.8, tl.srt = 90, cl.pos = "b",
+         title = "(b) Genre profiles (SD units)", mar = c(0, 0, 1.5, 0))
+```
+
+Energy, loudness and acousticness share an intensity dimension (energy–loudness $\rho = 0.66$; Figure 3a), yet hit share rises with loudness and falls at high energy, so both effects should sharpen in a joint model. Genre explains at most 21% of any audio feature's variance, but subgenre explains 40% of release year's (Figure 3b). Given the background's points on recency and vocals, I expect subgenre, year and instrumentalness to predict best.
+
+# Regression Analysis
+
+## Explaining Popularity Among Tracks With Non-zero Scores
+
+```{r q2a-models}
+# Simple regression on one audio feature
+lm_simple <- lm(track_popularity ~ danceability, data = train)
+
+# Fit multiple regression on all tracks
+lm_all <- lm(track_popularity ~ danceability + energy + loudness + acousticness + valence +
+               speechiness + instrumentalness + liveness + tempo + duration_min + mode +
+               release_year + playlist_genre, data = train)
+
+# Average residual of the zero-popularity tracks
+mean_resid_zero <- mean(resid(lm_all)[train$track_popularity == 0])
+
+# Refit on tracks with popularity above 0
+train_nz <- subset(train, track_popularity > 0)
+lm_nz <- update(lm_all, data = train_nz)
+
+# Drop genre or the audio features in turn
+lm_no_genre <- update(lm_nz, . ~ . - playlist_genre)
+lm_no_audio <- update(lm_nz, . ~ . - danceability - energy - loudness - acousticness -
+                        valence - speechiness - instrumentalness - liveness - tempo - mode)
+group_r2 <- c(full = summary(lm_nz)$r.squared, no_genre = summary(lm_no_genre)$r.squared,
+              no_audio = summary(lm_no_audio)$r.squared)
+
+# Artist-clustered joint (Wald) tests for each group
+vcov_cl <- vcovCL(lm_nz, cluster = ~ artist_id)
+f_genre <- waldtest(lm_no_genre, lm_nz, vcov = vcov_cl, test = "F")
+f_audio <- waldtest(lm_no_audio, lm_nz, vcov = vcov_cl, test = "F")
+
+# Simple-regression slopes for energy and loudness
+simple_slopes <- sapply(c("energy", "loudness"), function(v)
+  unname(coef(lm(reformulate(v, "track_popularity"), data = train_nz))[2]))
+
+# Check multicollinearity
+vif_nz <- vif(lm_nz)
+
+# Check influential points
+max_cook <- max(cooks.distance(lm_nz))
+
+# Residual spread across fitted deciles
+resid_sd <- tapply(resid(lm_nz), ntile(fitted(lm_nz), 10), sd)
+```
+
+```{r q2a-sqrt}
+# Original vs square-root response: CV RMSE on the popularity scale
+folds_nz <- make_folds(train_nz$artist_id)
+cv_pred <- data.frame(original = NA, sqrt = NA)[rep(1, nrow(train_nz)), ]
+for (k in 1:10) {
+  fit_orig <- update(lm_nz, data = train_nz[folds_nz != k, ])
+  fit_sqrt <- update(lm_nz, sqrt(track_popularity) ~ ., data = train_nz[folds_nz != k, ])
+  test <- train_nz[folds_nz == k, ]
+  cv_pred$original[folds_nz == k] <- predict(fit_orig, test)
+  # back-transform: square the prediction and add the residual variance
+  cv_pred$sqrt[folds_nz == k] <- predict(fit_sqrt, test)^2 + summary(fit_sqrt)$sigma^2
+}
+cv_rmse <- sapply(cv_pred, function(p) sqrt(mean((train_nz$track_popularity - p)^2)))
+```
+
+```{r fig4, fig.cap = "Residuals against fitted values and Q-Q plots: all tracks (top), popularity above 0 (bottom)", fig.width = 7, fig.height = 5.6, dev = "png", dpi = 150}
+# Regression diagnostics
+par(mfrow = c(2, 2), mar = c(4, 4, 2.5, 1), cex = 0.75)
+point_col <- rgb(0, 0, 0, 0.15)
+plot(lm_all, which = 1, caption = "", id.n = 0, col = point_col, main = "All tracks: residuals")
+plot(lm_all, which = 2, caption = "", id.n = 0, col = point_col, main = "All tracks: Q-Q")
+plot(lm_nz,  which = 1, caption = "", id.n = 0, col = point_col, main = "Popularity > 0: residuals")
+plot(lm_nz,  which = 2, caption = "", id.n = 0, col = point_col, main = "Popularity > 0: Q-Q")
+```
+
+Danceability alone is significant (0.8 points per 0.1, p < 0.001) but explains only 0.2% of the variance. Table 3's predictors raise R² to 8.8%, but the 2,093 zeros form a separate residual band, over-predicted by 36 points on average (Figure 4). I therefore model the 20,607 positive scores, like a hurdle model's positive part (Cragg, 1971) without its zero model; it explains popularity given a positive score. Residuals improve but stay non-normal and heteroscedastic. Back-transformed, a square-root response gives near-identical cross-validated RMSE (20.37 against 20.35), so I keep the original scale.
+
+```{r tab3}
+# Coefficients with ordinary and artist-clustered standard errors
+coefs     <- summary(lm_nz)$coefficients
+clustered <- coeftest(lm_nz, vcov = vcovCL(lm_nz, cluster = ~ artist_id))
+table3 <- data.frame(Estimate = coefs[, 1], SE = coefs[, 2], p = coefs[, 4],
+                     SE_clustered = clustered[, 2], p_clustered = clustered[, 4])
+rownames(table3) <- c("Intercept", "Danceability", "Energy", "Loudness (dB)", "Acousticness",
+                      "Valence", "Speechiness", "Instrumentalness", "Liveness",
+                      "Tempo (BPM)", "Duration (min)", "Mode (major = 1)", "Release year",
+                      "Genre: EDM", "Genre: latin", "Genre: r&b", "Genre: rap", "Genre: rock")
+se_ratio <- max(table3$SE_clustered[-1] / table3$SE[-1])
+table3$p <- show_p(table3$p)
+table3$p_clustered <- show_p(table3$p_clustered)
+grid_kable(table3[-1, ], digits = 2, align = "r",
+             col.names = c("Estimate", "SE", "p", "SE (clustered)", "p (clustered)"),
+             caption = paste0("Regression for popularity above 0 (n = 20,607); genres relative to pop; artist-clustered SEs (Cameron and Miller, 2015). Largest VIF ", sprintf("%.1f", max(vif_nz[, 1])), "; largest Cook's distance ", sprintf("%.3f", max_cook), "."))
+```
+
+Holding other predictors constant, EDM tracks score 11.1 points below pop, an extra minute is associated with 1.7 fewer points, 0.1 more energy with 1.8 fewer and an extra decibel with 1.1 more (Table 3). Both slopes steepen relative to simple regressions, as the predictor relationship analysis anticipated, yet all VIFs stay below 3. Dropping genre lowers R² from 7.6% (adjusted 7.5%) to 4.6%, more than dropping the nine continuous audio features and mode (to 5.3%, duration and year kept; artist-clustered F = 75.5 and 29.7, both p < 0.001).
+
+## Release Year and Non-linear Patterns
+
+```{r q2b}
+# Compare models with and without a squared year term
+lm_year2 <- update(lm_nz, . ~ . + I(release_year^2))
+f_test <- anova(lm_nz, lm_year2)
+f_test_clustered <- waldtest(lm_nz, lm_year2, test = "F",
+                             vcov = vcovCL(lm_year2, cluster = ~ artist_id))
+adj_r2 <- c(linear = summary(lm_nz)$adj.r.squared,
+            squared = summary(lm_year2)$adj.r.squared)
+b <- coef(lm_year2)
+lowest_year <- -b["release_year"] / (2 * b["I(release_year^2)"])
+
+# Natural spline check (Session 6)
+lm_spline <- update(lm_nz, . ~ . - release_year + ns(release_year, df = 4))
+adj_r2_spline <- summary(lm_spline)$adj.r.squared
+n_before_1970 <- sum(train_nz$release_year < 1970)
+```
+
+```{r fig5, fig.cap = "Predicted popularity by release year for a typical pop track: squared year term with artist-clustered 95\\% band (solid) and natural spline (dashed).", fig.width = 5.5, fig.height = 2.8}
+# Predicted popularity for a typical pop track
+typical <- data.frame(danceability = median(train_nz$danceability),
+                      energy = median(train_nz$energy), loudness = median(train_nz$loudness),
+                      acousticness = median(train_nz$acousticness),
+                      valence = median(train_nz$valence), speechiness = median(train_nz$speechiness),
+                      instrumentalness = median(train_nz$instrumentalness),
+                      liveness = median(train_nz$liveness), tempo = median(train_nz$tempo),
+                      duration_min = median(train_nz$duration_min), mode = 1,
+                      playlist_genre = factor("pop", levels = levels(train_nz$playlist_genre)))
+year_grid <- data.frame(typical, release_year = 1960:2020, row.names = NULL)
+year_grid$fit <- predict(lm_year2, newdata = year_grid)
+year_grid$spline <- predict(lm_spline, newdata = year_grid)
+
+# Artist-clustered 95% band: se = sqrt(x'Vx)
+X <- model.matrix(delete.response(terms(lm_year2)), data = year_grid)
+V <- vcovCL(lm_year2, cluster = ~ artist_id)
+se_fit <- sqrt(rowSums((X %*% V) * X))
+year_grid$lwr <- year_grid$fit - 1.96 * se_fit
+year_grid$upr <- year_grid$fit + 1.96 * se_fit
+
+ggplot(year_grid, aes(x = release_year)) +
+  geom_ribbon(aes(ymin = lwr, ymax = upr), fill = "#cde2fb") +
+  geom_line(aes(y = fit, colour = "Squared term", linetype = "Squared term"), linewidth = 1) +
+  geom_line(aes(y = spline, colour = "Natural spline", linetype = "Natural spline"),
+            linewidth = 0.8) +
+  scale_colour_manual(values = c("Squared term" = blue, "Natural spline" = orange)) +
+  scale_linetype_manual(values = c("Squared term" = "solid", "Natural spline" = "dashed")) +
+  labs(x = "Album release year", y = "Predicted popularity", colour = NULL, linetype = NULL) +
+  theme_minimal(base_size = 9) + theme(legend.position = "bottom")
+
+pred_quote <- year_grid[year_grid$release_year %in% c(2001, 2010, 2019),
+                        c("release_year", "fit", "spline")]
+```
+
+The exploratory analysis's U-shape suggests a squared year term, which improves the fit (F = 223.6; artist-clustered F = 81.6; both p < 0.001; adjusted R² 7.5% to 8.5%). For a typical pop track, predicted popularity bottoms out at 46.0 around 2001 and reaches 50.5 for 2019 (Figure 5); a better-fitting natural spline (adjusted R² 9.7%) puts the minimum near 2012, so its location is sample- and model-specific. In plain words, recent and long-surviving tracks both outscore 2000s releases, a pattern excluded zeros cannot cause.
+
+# Regularisation: Lasso and Ridge
+
+## Model Development and Validation
+
+```{r q3-design}
+# Positive-popularity tracks only
+train3 <- subset(train, track_popularity > 0)
+valid3 <- subset(valid, track_popularity > 0)
+
+# Expanded predictor set: squares, pairwise products, key, mode, genre, subgenre,
+# year and its square, genre interactions
+big_formula <- ~ (danceability + energy + valence + loudness + acousticness +
+                  instrumentalness + speechiness + liveness + tempo + duration_min)^2 +
+  I(danceability^2) + I(energy^2) + I(valence^2) + I(loudness^2) + I(acousticness^2) +
+  I(instrumentalness^2) + I(speechiness^2) + I(liveness^2) + I(tempo^2) + I(duration_min^2) +
+  mode + key + release_year + I((release_year - 2010)^2) +
+  playlist_genre + playlist_subgenre + playlist_genre:(energy + loudness + acousticness)
+
+x_train <- model.matrix(big_formula, data = train3)[, -1]
+x_valid <- model.matrix(big_formula, data = valid3)[, -1]
+stopifnot(identical(colnames(x_train), colnames(x_valid)))
+
+# Standardise with the training means and SDs (applied to both files)
+x_mean  <- colMeans(x_train)
+x_sd    <- apply(x_train, 2, sd)
+x_train <- scale(x_train, center = x_mean, scale = x_sd)
+x_valid <- scale(x_valid, center = x_mean, scale = x_sd)
+y_train <- train3$track_popularity
+y_valid <- valid3$track_popularity
+
+# Validation RMSE and R-squared
+val_metrics <- function(pred) {
+  c(RMSE = sqrt(mean((y_valid - pred)^2)),
+    R2   = 1 - sum((y_valid - pred)^2) / sum((y_valid - mean(y_valid))^2))
+}
+```
+
+```{r q3-fit}
+# Artist-grouped folds
+folds3 <- make_folds(train3$artist_id)
+stopifnot(all(tapply(folds3, train3$artist_id, function(f) length(unique(f))) == 1))
+
+# Fit lasso and ridge with 10-fold CV (MSE); predictors are already standardised
+cv_lasso <- cv.glmnet(x_train, y_train, alpha = 1, foldid = folds3,
+                      standardize = FALSE, keep = TRUE)
+cv_ridge <- cv.glmnet(x_train, y_train, alpha = 0, foldid = folds3, standardize = FALSE)
+
+# OLS with the same predictors (genre dummies dropped: implied by subgenre)
+ols_cols <- !grepl("^playlist_genre", colnames(x_train))
+stopifnot(sum(!ols_cols) == 5)
+ols_fit  <- lm(y_train ~ x_train[, ols_cols])
+stopifnot(!anyNA(coef(ols_fit)))                 # no aliased columns
+ols_pred <- cbind(1, x_valid[, ols_cols]) %*% coef(ols_fit)
+
+# Number of terms kept by the lasso
+n_kept <- c(min = sum(coef(cv_lasso, s = "lambda.min")[-1] != 0),
+            se1 = sum(coef(cv_lasso, s = "lambda.1se")[-1] != 0))
+
+# Compare the three models on the validation file
+results_full <- rbind(
+  "OLS"                = val_metrics(ols_pred),
+  "Lasso (lambda.min)" = val_metrics(predict(cv_lasso, newx = x_valid, s = "lambda.min")),
+  "Lasso (lambda.1se)" = val_metrics(predict(cv_lasso, newx = x_valid, s = "lambda.1se")),
+  "Ridge (lambda.min)" = val_metrics(predict(cv_ridge, newx = x_valid, s = "lambda.min")))
+
+# Fold-to-fold RMSE and random (ungrouped) folds
+cv_rmse_grouped <- sqrt(min(cv_lasso$cvm))
+pred_cv <- cv_lasso$fit.preval[, cv_lasso$index["min", 1]]
+fold_rmse <- tapply((y_train - pred_cv)^2, folds3, function(e) sqrt(mean(e)))
+set.seed(2026)
+cv_lasso_random <- cv.glmnet(x_train, y_train, alpha = 1, nfolds = 10, standardize = FALSE)
+cv_rmse_random <- sqrt(min(cv_lasso_random$cvm))
+```
+
+```{r q3-subsample}
+# 20 random subsamples of 2,000 tracks (artist-grouped folds within each)
+results_small <- data.frame()
+for (r in 1:20) {
+  set.seed(1000 + r)
+  idx <- sample(nrow(x_train), 2000)
+  x_s <- x_train[idx, ]
+  y_s <- y_train[idx]
+  folds_s <- make_folds(train3$artist_id[idx], seed = 1000 + r)
+
+  ols_s <- lm(y_s ~ x_s[, ols_cols])
+  b <- coef(ols_s)
+  stopifnot(!anyNA(b))
+  lasso_s <- cv.glmnet(x_s, y_s, alpha = 1, foldid = folds_s, standardize = FALSE)
+  ridge_s <- cv.glmnet(x_s, y_s, alpha = 0, foldid = folds_s, standardize = FALSE)
+
+  results_small <- rbind(results_small, data.frame(
+    rep = r,
+    model = c("OLS", "Lasso (lambda.min)", "Ridge (lambda.min)"),
+    rbind(val_metrics(cbind(1, x_valid[, ols_cols]) %*% b),
+          val_metrics(predict(lasso_s, newx = x_valid, s = "lambda.min")),
+          val_metrics(predict(ridge_s, newx = x_valid, s = "lambda.min")))))
+}
+small_summary <- results_small %>%            # mean and range over the 20 repeats
+  group_by(model) %>%
+  summarise(R2_min = min(R2), R2_max = max(R2), RMSE = mean(RMSE), R2 = mean(R2))
+# Repeats where shrinkage beats OLS
+shrinkage_wins <- results_small %>%
+  group_by(rep) %>%
+  summarise(lasso = RMSE[model == "Lasso (lambda.min)"] < RMSE[model == "OLS"],
+            ridge = RMSE[model == "Ridge (lambda.min)"] < RMSE[model == "OLS"])
+stopifnot(all(shrinkage_wins$lasso), all(shrinkage_wins$ridge))
+```
+
+```{r tab4}
+# Put full-data and subsample results side by side
+small <- as.data.frame(small_summary)
+rownames(small) <- small$model
+table4 <- data.frame(Model      = rownames(results_full),
+                     RMSE_full  = results_full[, "RMSE"],
+                     R2_full    = 100 * results_full[, "R2"],
+                     RMSE_small = small[rownames(results_full), "RMSE"],
+                     R2_small   = 100 * small[rownames(results_full), "R2"])
+options(knitr.kable.NA = "Not fitted")
+grid_kable(table4, digits = 2, row.names = FALSE, escape = FALSE,
+             col.names = c("Model", "RMSE", "$R^2$ (\\%)", "RMSE", "$R^2$ (\\%)"),
+             caption = "Validation performance (popularity above 0, n = 5,129): full training file and mean of 20 subsamples of 2,000 tracks.")
+```
+
+```{r fig6, fig.cap = "Lasso cross-validation error and coefficient paths; dashed lines: lambda.min and lambda.1se.", fig.width = 7, fig.height = 3}
+# Cross-validation curve and coefficient path plot for the lasso
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1), cex = 0.7)
+plot(cv_lasso)
+plot(cv_lasso$glmnet.fit, xvar = "lambda")
+abline(v = log(c(cv_lasso$lambda.min, cv_lasso$lambda.1se)), lty = 2)
+```
+
+Zeros are again excluded. The 122 candidate terms add squares, pairwise products of audio features, key, subgenre and genre–audio interactions. $\lambda$ minimises artist-grouped 10-fold cross-validated MSE, the square of the evaluation RMSE. At $\lambda_{min}$ the lasso keeps 103 terms, dropping 19 that include four genre dummies redundant given subgenre; at $\lambda_{1se}$ it keeps 29, mostly subgenre dummies plus instrumentalness, squared danceability and squared year (Figure 6; Tables A1–A2). As terms are nested or correlated, selection does not measure importance.
+
+On the full data the three models are practically indistinguishable (Table 4): with about 170 tracks per coefficient, OLS has little variance to remove. On 2,000-track subsamples (17 per coefficient) OLS overfits and both shrinkage methods beat it in all 20 (mean validation R² 11.4% against 13.9%), so shrinkage pays when data are scarce.
+
+## Contribution of Predictor Groups
+
+```{r q3b}
+# Lasso without each variable group (all terms involving the group removed)
+group_patterns <- c("Genre and subgenre" = "playlist_genre|playlist_subgenre",
+                    "Mood and energy"    = "danceability|energy|valence|loudness",
+                    "Sound texture"      = "acousticness|instrumentalness|speechiness|liveness",
+                    "Musical structure"  = "tempo|duration_min|key|mode",
+                    "Release year"       = "release_year")
+full_r2 <- results_full["Lasso (lambda.min)", "R2"]
+drop_results <- data.frame()
+for (g in names(group_patterns)) {
+  drop <- grepl(group_patterns[g], colnames(x_train))
+  cv_g <- cv.glmnet(x_train[, !drop], y_train, alpha = 1, foldid = folds3, standardize = FALSE)
+  r2_g <- val_metrics(predict(cv_g, newx = x_valid[, !drop], s = "lambda.min"))["R2"]
+  drop_results <- rbind(drop_results,
+                        data.frame(group = g, terms_removed = sum(drop), R2 = r2_g))
+}
+drop_results$change <- 100 * (drop_results$R2 - full_r2)   # percentage points
+```
+
+```{r fig7, fig.cap = "Change in validation $R^2$ when each variable group is left out of the lasso.", fig.width = 5.5, fig.height = 2.4}
+ggplot(drop_results, aes(x = reorder(group, change), y = change)) +
+  geom_col(fill = blue, width = 0.6) +
+  geom_text(aes(label = paste0(sprintf("%.1f", change), " (", terms_removed, " terms)")),
+            hjust = 1.08, size = 3) +
+  coord_flip() +
+  expand_limits(y = -12.5) +
+  labs(x = NULL, y = "Change in validation R-squared (percentage points)") +
+  theme_minimal(base_size = 9)
+```
+
+Leaving out genre and subgenre cuts validation R² from 16.5% to 7.1% (Figure 7); no other group costs over 1.2 points, and musical structure can go without loss. As the predictor relationship analysis implied, genre explains too little of any audio feature for sound to replace it, while release year costs only 0.7 points, probably because subgenre explains 40% of its variance.
+
+# Hit Classification
+
+## Classification Performance
+
+```{r q4-data}
+# All tracks; zero popularity counts as a non-hit
+train4 <- train
+valid4 <- valid
+
+# Centre numeric predictors at their training means
+numeric4 <- c("danceability", "energy", "valence", "loudness", "acousticness",
+              "instrumentalness", "speechiness", "liveness", "tempo",
+              "duration_min", "release_year")
+for (v in numeric4) {
+  centre <- mean(train[[v]])
+  train4[[v]] <- train[[v]] - centre
+  valid4[[v]] <- valid[[v]] - centre
+}
+
+# Response: numeric 0/1 for logistic regression, a factor for LDA and QDA
+train4$class <- factor(train4$hit, levels = c(0, 1))
+valid4$class <- factor(valid4$hit, levels = c(0, 1))
+
+# Predictors: audio features, mode, year and its square, subgenre
+f_hit <- hit ~ danceability + energy + valence + loudness + acousticness +
+  instrumentalness + speechiness + liveness + tempo + duration_min + mode +
+  release_year + I(release_year^2) + playlist_subgenre
+f_lda <- update(f_hit, class ~ .)
+# QDA uses genre instead of subgenre
+f_qda <- update(f_lda, . ~ . - playlist_subgenre + playlist_genre)
+
+folds4 <- make_folds(train4$artist_id)
+
+# Does QDA with subgenre fit in every training fold?
+qda_sub_fails <- sapply(1:10, function(k)
+  inherits(try(qda(f_lda, data = train4[folds4 != k, ]), silent = TRUE), "try-error"))
+# subgenres with no hits in the training part of each failing fold
+empty_subgenres <- lapply(which(qda_sub_fails), function(k) {
+  hits_k <- table(train4$playlist_subgenre[folds4 != k & train4$hit == 1])
+  names(hits_k)[hits_k == 0]
+})
+# Mean QDA probability with subgenre (full file)
+qda_sub_full <- qda(f_lda, data = train4)
+qda_sub_mean_p <- mean(predict(qda_sub_full, valid4)$posterior[, "1"])
+```
+
+```{r q4-fit}
+# Fit the three classifiers on the full training file
+logit_fit <- glm(f_hit, data = train4, family = binomial)
+lda_fit   <- lda(f_lda, data = train4)
+qda_fit   <- qda(f_qda, data = train4)
+
+# Predicted probabilities of a hit for the validation tracks
+prob_valid <- data.frame(
+  Logistic = predict(logit_fit, valid4, type = "response"),
+  LDA      = predict(lda_fit, valid4)$posterior[, "1"],
+  QDA      = predict(qda_fit, valid4)$posterior[, "1"])
+
+# Out-of-fold probabilities from artist-grouped 10-fold CV (used to pick thresholds)
+prob_cv <- data.frame(Logistic = NA, LDA = NA, QDA = NA)[rep(1, nrow(train4)), ]
+for (k in 1:10) {
+  tr <- train4[folds4 != k, ]
+  te <- train4[folds4 == k, ]
+  prob_cv$Logistic[folds4 == k] <- predict(glm(f_hit, data = tr, family = binomial), te, type = "response")
+  prob_cv$LDA[folds4 == k]      <- predict(lda(f_lda, data = tr), te)$posterior[, "1"]
+  prob_cv$QDA[folds4 == k]      <- predict(qda(f_qda, data = tr), te)$posterior[, "1"]
+}
+
+# Average precision: mean precision at the rank of each hit
+pr_auc <- function(y, p) {
+  y <- y[order(-p)]
+  precision <- cumsum(y) / seq_along(y)
+  sum(precision[y == 1]) / sum(y)
+}
+
+# Threshold: highest cut-off with CV recall of at least 50% (training data only)
+pick_threshold <- function(p, y, target_recall = 0.5) {
+  cuts <- sort(unique(p), decreasing = TRUE)
+  recall <- sapply(cuts, function(t) mean(p[y == 1] >= t))
+  cuts[which(recall >= target_recall)[1]]
+}
+
+y_valid4 <- valid4$hit
+table5 <- data.frame()
+confusion <- list()
+for (m in names(prob_valid)) {
+  threshold <- pick_threshold(prob_cv[[m]], train4$hit)
+  predicted <- as.integer(prob_valid[[m]] >= threshold)
+  confusion[[m]] <- table(Predicted = predicted, Actual = y_valid4)
+  tp <- sum(predicted == 1 & y_valid4 == 1)
+  precision <- tp / sum(predicted == 1)
+  recall    <- tp / sum(y_valid4 == 1)
+  table5 <- rbind(table5, data.frame(
+    Model     = m,
+    CV_AUC    = as.numeric(auc(train4$hit, prob_cv[[m]], quiet = TRUE)),
+    ROC_AUC   = as.numeric(auc(y_valid4, prob_valid[[m]], quiet = TRUE)),
+    Avg_prec  = pr_auc(y_valid4, prob_valid[[m]]),
+    Mean_prob = mean(prob_valid[[m]]),
+    Threshold = threshold,
+    Precision = precision,
+    Recall    = recall,
+    F1        = 2 * precision * recall / (precision + recall),
+    Top250    = mean(y_valid4[order(-prob_valid[[m]])][1:250])))
+}
+
+# Accuracy: all-non-hit baseline vs logistic
+accuracy_no_hits  <- mean(y_valid4 == 0)
+logistic_flagged  <- prob_valid$Logistic >= table5$Threshold[table5$Model == "Logistic"]
+accuracy_logistic <- mean(as.integer(logistic_flagged) == y_valid4)
+```
+
+Using all training tracks (zeros as non-hits), logistic regression and LDA use the audio features, mode, year and its square, and subgenre. With subgenre (666 covariance parameters per class), QDA failed in one artist-grouped fold: both new jack swing hits were held out, leaving that dummy constant among hits and their covariance matrix singular. Where it fits, its probabilities are extreme (mean 0.45), so QDA uses genre.
+
+```{r tab5}
+table5_show <- data.frame(
+  Measure = c("CV ROC AUC (training file)", "ROC AUC", "Average precision",
+              "Mean predicted probability", "Threshold", "Precision at threshold",
+              "Recall at threshold", "F1 at threshold", "Precision in top 250"),
+  t(table5[, -1]), row.names = NULL)
+grid_kable(table5_show, digits = 3, row.names = FALSE,
+             col.names = c("", table5$Model),
+             caption = "Hit classifiers on the validation file (base rate 0.094); thresholds set by artist-grouped cross-validation on the training file.")
+```
+
+```{r fig8, fig.cap = "ROC and precision-recall curves on the validation file (grey: random ranking).", fig.width = 7, fig.height = 3}
+# ROC and precision-recall curves
+curves <- data.frame()
+for (m in names(prob_valid)) {
+  r <- roc(y_valid4, prob_valid[[m]], quiet = TRUE)
+  o <- order(-prob_valid[[m]])
+  curves <- rbind(curves,
+    data.frame(model = m, type = "ROC", x = 1 - r$specificities, y = r$sensitivities),
+    data.frame(model = m, type = "Precision-recall",
+               x = cumsum(y_valid4[o]) / sum(y_valid4),
+               y = cumsum(y_valid4[o]) / seq_along(o)))
+}
+curves$type <- factor(curves$type, levels = c("ROC", "Precision-recall"))
+baseline <- data.frame(type = factor(c("ROC", "Precision-recall"), levels = levels(curves$type)),
+                       intercept = c(0, mean(y_valid4)), slope = c(1, 0))
+
+ggplot(curves, aes(x, y, colour = model)) +
+  geom_abline(data = baseline, aes(intercept = intercept, slope = slope), colour = grey) +
+  geom_line(linewidth = 0.6) +
+  facet_wrap(~ type) +
+  scale_colour_manual(values = c(Logistic = blue, LDA = orange, QDA = "#1baf7a")) +
+  labs(x = "False positive rate (ROC) / recall (PR)",
+       y = "True positive rate (ROC) / precision (PR)", colour = NULL) +
+  theme_minimal(base_size = 9)
+```
+
+Accuracy misleads: calling every track a non-hit scores 90.6%, above logistic regression's 82.2% at the threshold below. I therefore assess ranking (discrimination), probability scale (calibration) and decisions (classification) separately. ROC AUC can look good while most flagged tracks are non-hits, as the many non-hits dilute its false-positive rate; average precision, the area under the precision-recall curve, exposes this (Table 5; Figure 8). Logistic regression and LDA rank almost equally well; QDA trails and overstates probabilities. Hits vary less in instrumentalness and duration (Table A3), favouring QDA in principle, but a second covariance matrix for skewed, zero-heavy features costs more variance than it saves bias, so LDA suits these data better.
+
+```{r tab6}
+# Odds ratios with artist-clustered 95% CIs
+b_logit  <- coef(logit_fit)
+se_logit <- sqrt(diag(vcovCL(logit_fit, cluster = ~ artist_id)))
+change <- c(danceability = 0.1, energy = 0.1, valence = 0.1, loudness = 1,
+            acousticness = 0.1, instrumentalness = 0.1, speechiness = 0.1,
+            liveness = 0.1, tempo = 10, duration_min = 1, mode = 1)
+table6 <- data.frame(Change = c("+0.1", "+0.1", "+0.1", "+1 dB", "+0.1", "+0.1", "+0.1",
+                                "+0.1", "+10 BPM", "+1 minute", "major vs minor"),
+                     OR    = exp(b_logit[names(change)] * change),
+                     Lower = exp((b_logit[names(change)] - 1.96 * se_logit[names(change)]) * change),
+                     Upper = exp((b_logit[names(change)] + 1.96 * se_logit[names(change)]) * change))
+rownames(table6) <- c("Danceability", "Energy", "Valence", "Loudness", "Acousticness",
+                      "Instrumentalness", "Speechiness", "Liveness", "Tempo", "Duration", "Mode")
+subgenre_or <- sort(exp(b_logit[grep("subgenre", names(b_logit))]))   # baseline: album rock
+grid_kable(table6, digits = 2,
+             col.names = c("Change", "Odds ratio", "95% CI lower", "95% CI upper"),
+             caption = "Logistic regression odds ratios with artist-clustered confidence intervals.")
+```
+
+Holding other predictors constant, 0.1 more energy or instrumentalness is associated with 25% and 21% lower odds of a hit respectively, and an extra decibel with 23% higher odds (Table 6). Subgenre effects are larger still: post-teen pop has 3.8 times the odds of album rock.
+
+```{r tab7}
+# Confusion matrix for the logistic model at its threshold
+cm <- confusion$Logistic
+stopifnot(all(dim(cm) == c(2, 2)))
+table7 <- data.frame(Actual = c("Hit", "Not a hit"),
+                     Predicted_hit = c(cm["1", "1"], cm["1", "0"]),
+                     Predicted_not = c(cm["0", "1"], cm["0", "0"]))
+grid_kable(table7, row.names = FALSE,
+             col.names = c("Actual", "Predicted hit", "Predicted not a hit"),
+             caption = paste0("Logistic regression confusion matrix (validation file), threshold ",
+                              round(table5$Threshold[table5$Model == "Logistic"], 2)))
+```
+
+For a label wanting half of all hits, the threshold is the highest cut-off with cross-validated training recall of at least 50% (`r sprintf("%.2f", table5$Threshold[table5$Model == "Logistic"])`). It flags 1,057 tracks, catching 292 of 531 hits: recall 55%, precision 28% (three times the base rate), F1 0.37 (Table 7). LDA ranks the top slightly better but decides almost identically; I prefer logistic regression, which avoids LDA's normality assumption.
+
+## Class Weighting and Calibration
+
+```{r q4b}
+# Case weights that make hits and non-hits count equally: n / (2 x class size)
+n_all  <- nrow(train4)
+n_hit  <- sum(train4$hit == 1)
+n_non  <- n_all - n_hit
+train4$w <- ifelse(train4$hit == 1, n_all / (2 * n_hit), n_all / (2 * n_non))
+
+# Weighted logistic regression (quasibinomial accepts non-integer weights)
+logit_w <- glm(f_hit, data = train4, family = quasibinomial, weights = w)
+
+# Compare coefficients
+coef_compare <- data.frame(Unweighted = coef(logit_fit), Weighted = coef(logit_w))
+coef_compare$Change <- coef_compare$Weighted - coef_compare$Unweighted
+coef_compare$Change_SE <- coef_compare$Change / sqrt(diag(vcov(logit_fit)))[rownames(coef_compare)]
+intercept_shift <- coef_compare["(Intercept)", "Change"]
+max_slope_shift <- max(abs(coef_compare$Change_SE[-1]))     # in standard errors
+
+# Average predicted probability on the validation file
+eta_w <- predict(logit_w, valid4, type = "link")
+correction <- log(n_non / n_hit)
+mean_prob <- c(unweighted = mean(prob_valid$Logistic),
+               weighted   = mean(plogis(eta_w)),
+               corrected  = mean(plogis(eta_w - correction)),
+               actual     = mean(y_valid4))
+auc_weighted <- as.numeric(auc(y_valid4, plogis(eta_w), quiet = TRUE))
+
+# Flagged tracks, recall and precision at a 0.5 cut-off
+at_half <- function(p) {
+  flagged <- p >= 0.5
+  c(Flagged   = sum(flagged),
+    Recall    = sum(flagged & y_valid4 == 1) / sum(y_valid4 == 1),
+    Precision = sum(flagged & y_valid4 == 1) / sum(flagged))
+}
+```
+
+```{r tab8}
+# Calibration, ranking and decisions before and after weighting
+table8 <- data.frame(
+  Model = c("Unweighted", "Weighted", "Weighted, intercept corrected", "Actual hit share"),
+  Mean_prob = mean_prob[c("unweighted", "weighted", "corrected", "actual")],
+  ROC_AUC = c(table5$ROC_AUC[table5$Model == "Logistic"], auc_weighted, auc_weighted, NA),
+  rbind(at_half(prob_valid$Logistic), at_half(plogis(eta_w)),
+        at_half(plogis(eta_w - correction)), NA))
+options(knitr.kable.NA = "")
+grid_kable(table8, digits = c(0, 3, 3, 0, 3, 3), row.names = FALSE,
+             col_spec = "|L{4.2cm}|R{2.6cm}|R{1.6cm}|R{1.8cm}|R{1.8cm}|R{2cm}|",
+             col.names = c("Logistic regression", "Mean predicted probability", "ROC AUC",
+                           "Flagged at 0.5", "Recall at 0.5", "Precision at 0.5"),
+             caption = "Effect of balancing case weights (validation file); last three columns at a 0.5 cut-off.")
+```
+
+Balancing weights (5.39 for hits, 0.55 otherwise) raise the intercept by 2.20, move no slope by more than 1.6 standard errors (Table A4) and lift the mean predicted probability from 9.8% to 40.2%, against a true 9.4% (Table 8). Weighting mimics oversampling hits, which in a correctly specified logistic regression shifts only the intercept, by the log ratio of sampling rates (King and Zeng, 2001): log(20,596/2,104) = 2.28, close to 2.20. Subtracting it restores a mean of 9.8%. Ranking barely changes (ROC AUC 0.804), so weighting mainly moves the operating point: at a 0.5 cut-off, recall rises from 3% to 80% and precision falls from 57% to 19%.
+
+A manager filling 250 slots needs only a ranking; calibrated probabilities matter when the numbers themselves are used, such as forecasting a slate's hits or weighing a track's hit probability against promotion costs.
+
+# Extended Analysis and Business Insights
+
+## Distinctiveness and Genre-specific Energy Effects
+
+```{r q5-distance}
+# Idea 1: is there a best level of distinctiveness?
+# Distance of each track from its genre's average sound (nine standardised audio features)
+audio9 <- c("danceability", "energy", "valence", "loudness", "acousticness",
+            "instrumentalness", "speechiness", "liveness", "tempo")
+z <- scale(train[, audio9])                        # training means and SDs
+genre_mean <- aggregate(as.data.frame(z), by = list(genre = train$playlist_genre), FUN = mean)
+own_genre_mean <- as.matrix(genre_mean[match(train$playlist_genre, genre_mean$genre), -1])
+train4$distance <- sqrt(rowSums((z - own_genre_mean)^2))
+
+# Add the distance and its square to the baseline logistic regression
+logit_dist <- update(logit_fit, . ~ . + distance + I(distance^2))
+lr_dist <- anova(logit_fit, logit_dist, test = "Chisq")
+wald_dist <- waldtest(logit_fit, logit_dist, test = "Chisq",
+                      vcov = vcovCL(logit_dist, cluster = ~ artist_id))
+
+# Turning point of the fitted quadratic in distance
+b_dist <- coef(logit_dist)
+dist_turning <- -b_dist["distance"] / (2 * b_dist["I(distance^2)"])
+
+# Raw hit share in each tenth of distance
+dist_decile <- train4 %>%
+  mutate(decile = ntile(distance, 10)) %>%
+  group_by(decile) %>%
+  summarise(distance = median(distance), hit_share = mean(hit))
+```
+
+```{r q5-energy}
+# Idea 2: does the effect of energy depend on genre?
+logit_energy <- update(logit_fit, . ~ . + energy:playlist_genre)
+lr_energy <- anova(logit_fit, logit_energy, test = "Chisq")
+wald_energy <- waldtest(logit_fit, logit_energy, test = "Chisq",
+                        vcov = vcovCL(logit_energy, cluster = ~ artist_id))
+
+# Odds ratio for +0.1 energy in each genre
+energy_or <- function(model) {
+  b <- coef(model)
+  genres <- levels(train4$playlist_genre)
+  slope <- sapply(genres, function(g)
+    b["energy"] + ifelse(g == "pop", 0, b[paste0("energy:playlist_genre", g)]))
+  setNames(exp(0.1 * slope), genres)
+}
+energy_or_all <- energy_or(logit_energy)
+
+# Typical track: medians, major key, most common subgenre
+most_common <- function(x) names(which.max(table(droplevels(x))))
+typical5 <- train4[1, ]
+for (v in numeric4) typical5[[v]] <- median(train4[[v]])
+typical5$mode <- 1
+typical5$playlist_subgenre <- factor(most_common(train4$playlist_subgenre),
+                                     levels = levels(train4$playlist_subgenre))
+typical5$playlist_genre <- train4$playlist_genre[match(typical5$playlist_subgenre,
+                                                       train4$playlist_subgenre)]
+typical_subgenre <- sapply(levels(train4$playlist_genre), function(g)
+  most_common(train4$playlist_subgenre[train4$playlist_genre == g]))
+```
+
+```{r tab9}
+table9 <- data.frame(
+  Idea = c("Best level of distinctiveness", "Effect of energy depends on genre"),
+  Terms_added = c("distance + distance squared", "energy x genre (5 terms)"),
+  LR_chi2 = c(lr_dist$Deviance[2], lr_energy$Deviance[2]),
+  df = c(lr_dist$Df[2], lr_energy$Df[2]),
+  p_LR = c(lr_dist$`Pr(>Chi)`[2], lr_energy$`Pr(>Chi)`[2]),
+  p_clustered = c(wald_dist$`Pr(>Chisq)`[2], wald_energy$`Pr(>Chisq)`[2]))
+table9$p_LR <- show_p(table9$p_LR)
+table9$p_clustered <- show_p(table9$p_clustered)
+grid_kable(table9, digits = 1, row.names = FALSE,
+             col_spec = "|L{3.8cm}|L{3.6cm}|R{1.9cm}|r|R{1.6cm}|R{2.4cm}|",
+             col.names = c("Idea", "Terms added", "LR chi-squared", "df", "p (LR test)",
+                           "p (artist-clustered Wald)"),
+             caption = "Tests of the two ideas (logistic regression, training file)")
+```
+
+```{r fig9, fig.cap = "Predicted hit probability for a typical track (numeric predictors at medians, major key, most common subgenre): (a) by distance, with artist-clustered 95\\% band; (b) by energy within each genre.", fig.show = "hold", out.width = "49%", fig.width = 3.8, fig.height = 3}
+# (a) Distance, with an artist-clustered 95% band computed on the log-odds scale
+dist_grid <- typical5[rep(1, 50), ]
+dist_grid$distance <- seq(min(train4$distance), quantile(train4$distance, 0.99),
+                          length.out = 50)
+X_dist <- model.matrix(delete.response(terms(logit_dist)), data = dist_grid)
+stopifnot(identical(colnames(X_dist), names(coef(logit_dist))))
+eta_dist <- drop(X_dist %*% coef(logit_dist))
+se_dist  <- sqrt(rowSums((X_dist %*% vcovCL(logit_dist, cluster = ~ artist_id)) * X_dist))
+dist_grid$prob  <- plogis(eta_dist)
+dist_grid$lower <- plogis(eta_dist - 1.96 * se_dist)
+dist_grid$upper <- plogis(eta_dist + 1.96 * se_dist)
+
+ggplot(dist_grid, aes(x = distance)) +
+  geom_ribbon(aes(ymin = lower, ymax = upper), fill = "#cde2fb") +
+  geom_line(aes(y = prob), colour = blue, linewidth = 0.8) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(title = "(a) Distinctiveness", x = "Distance from genre average (SD units)",
+       y = "Probability of a hit")
+
+# (b) Energy in each genre
+energy_grid <- seq(0.3, 1, by = 0.05)
+energy_fit <- data.frame()
+for (g in levels(train4$playlist_genre)) {
+  new <- typical5[rep(1, length(energy_grid)), ]
+  new$playlist_genre    <- factor(g, levels = levels(train4$playlist_genre))
+  new$playlist_subgenre <- factor(typical_subgenre[g], levels = levels(train4$playlist_subgenre))
+  new$energy <- energy_grid - mean(train$energy)          # energy is centred in the model
+  energy_fit <- rbind(energy_fit, data.frame(genre = g, energy = energy_grid,
+                                             prob = predict(logit_energy, new, type = "response")))
+}
+ggplot(energy_fit, aes(energy, prob, colour = genre)) +
+  geom_line(linewidth = 0.8) +
+  scale_colour_manual(values = c(pop = "#2a78d6", edm = "#eb6834", latin = "#1baf7a",
+                                 "r&b" = "#eda100", rap = "#e87ba4", rock = "#008300")) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(title = "(b) Energy by genre", x = "Energy", y = "Probability of a hit", colour = NULL)
+```
+
+*Idea 1: hits sit at an intermediate distance from their genre's typical sound.* I add a track's Euclidean distance from its genre's mean on the nine standardised audio features (a crude proxy weighting them equally) and its square. They pass a likelihood-ratio test (p = 0.015) but not the artist-clustered test (p = 0.09; Table 9). The positive squared term gives a shallow trough near 2.5, not a peak (Figure 9a), and raw hit shares fall overall from 11.1% to 6.4% across distance deciles. The idea is not supported; Askin and Mauskapf (2017) found an optimum against chart peers.
+
+*Idea 2: genre conventions shape the effect of sound.* An energy × genre interaction improves the model (LR p < 0.001; clustered p = 0.02). Energy's association is negative in every genre, not just EDM, but varies in strength: 0.1 more energy goes with about 30% lower odds in pop and R&B against 16% in rock (Figure 9b). This supports genre-dependent magnitude, not direction, although 1,687 multi-genre tracks blur the labels.
+
+## Stability Across Release Periods
+
+```{r q5b}
+# Does the energy finding hold before 2017 and from 2017?
+period_check <- data.frame()
+period_or <- list()
+for (p in c("Before 2017", "2017 onwards")) {
+  keep <- if (p == "Before 2017") train$release_year < 2017 else train$release_year >= 2017
+  d <- train4[keep, ]
+  d$playlist_subgenre <- droplevels(d$playlist_subgenre)
+  base_p   <- glm(f_hit, data = d, family = binomial)
+  energy_p <- update(base_p, . ~ . + energy:playlist_genre)
+  lr <- anova(base_p, energy_p, test = "Chisq")
+  wald <- waldtest(base_p, energy_p, test = "Chisq",
+                   vcov = vcovCL(energy_p, cluster = ~ artist_id))
+  period_or[[p]] <- energy_or(energy_p)
+  period_check <- rbind(period_check, data.frame(
+    Period = p, Tracks = nrow(d), Hits = sum(d$hit),
+    OR_energy = exp(0.1 * coef(base_p)["energy"]),          # model without the interaction
+    p_LR = lr$`Pr(>Chi)`[2], p_clustered = wald$`Pr(>Chisq)`[2]))
+}
+table10 <- cbind(period_check, do.call(rbind, period_or))
+table10$p_LR <- show_p(table10$p_LR)
+table10$p_clustered <- show_p(table10$p_clustered)
+grid_kable(table10, digits = 2, row.names = FALSE,
+             col_spec = "|L{1.6cm}|r|r|R{1.8cm}|R{1.3cm}|R{1.8cm}|r|r|r|r|r|r|",
+             col.names = c("Period", "Tracks", "Hits", "OR (+0.1 energy)", "p (LR)",
+                           "p (clustered)", "pop", "edm", "latin", "r&b", "rap", "rock"),
+             caption = "Energy odds ratios (per 0.1) before and from 2017, overall and by genre; p-values test the energy-genre interaction.")
+```
+
+Before and from 2017 alike, energy's negative association holds (Table 10), but its genre differences are clear only before 2017 (clustered p < 0.001, against 0.26 from 2017): insufficient evidence for recent releases, not proof of no interaction.
+
+*Advice to a record-label manager.* Use the model to screen tracks, not to choose them. The strongest signals describe where a track sits rather than how it sounds: subgenre and release timing. Among sound features, clear vocals, loudness and restrained energy go with hits, and tracks typical of their genre do at least as well as outliers; these are past associations, not levers. Be modest: for unseen artists the models explain only about 16% of the variation in popularity; the artist's following, absent here, probably matters more. The top 250 validation tracks are 43% hits, 4.6 times the base rate, but finding half of all hits means flagging 2.6 non-hits per hit. Treat the scores as a first filter before A&R listening.
+
+# Conclusion
+
+Popularity and hits depend more on where a track sits than how it sounds: genre and subgenre carry the most unique information and release year matters non-linearly, while vocals, loudness and restrained energy add a little. Prediction is limited (16% of positive-score variance for unseen artists; ROC AUC 0.81), probably because artist following, marketing and playlist placement are missing.
+
+# Methodology and Reproducibility
+
+**Data preparation.** Both files pass through one function, `clean_data()`, so they are treated identically. `stopifnot()` checks confirm that the files hold the 28,356 distinct tracks in the supplied dataset, that no predictor is missing, that `hit` equals a popularity of 70 or more, and that cleaning removes only the track with tempo 0. Key becomes a factor, pop is the baseline genre and duration is converted to minutes. The four tracks with blank artist names each get their own identifier, because grouping them would invent a shared artist. Zeros are dropped only in regression and regularisation analyses. For ridge and the lasso, the design matrix is standardised with training means and standard deviations, the same values are applied to the validation file, and `glmnet`'s own standardisation is switched off (`standardize = FALSE`), so no validation information is used and nothing is scaled twice. The classification analysis centres numeric predictors at their training means so that the intercept describes an average track.
+
+**Functions and packages.** `dplyr`, `ggplot2` and `corrplot` summarise and plot. `lm()`, `car::vif()` and `splines::ns()` fit and check the regressions, and `lme4::lmer()` (Bates *et al.*, 2015) estimates the between-artist share of variance. `sandwich::vcovCL()` (Zeileis, Köll and Graham, 2020) with `lmtest::waldtest()` gives artist-clustered standard errors, Wald tests (including subgroup tests in the extended analysis) and confidence bands. `glmnet::cv.glmnet()` (Friedman, Tibshirani and Hastie, 2010) fits ridge (`alpha = 0`) and the lasso (`alpha = 1`). `glm()`, `MASS::lda()` and `MASS::qda()` (Venables and Ripley, 2002) fit the classifiers, with a factor response for LDA and QDA; `pROC` (Robin *et al.*, 2011) computes ROC AUC, and average precision is calculated from the ranked predictions. Analysis uses R `r getRversion()`.
+
+**Resampling and parameter choices.** `make_folds()` assigns whole artists to ten folds. Cross-validation folds and bootstrap resamples preserve artist grouping. The 20 model comparisons use random track-level subsamples of 2,000 observations, with artist grouping retained within each subsample's cross-validation folds. $\lambda$ minimises cross-validated MSE, and both `lambda.min` and `lambda.1se` are reported. Each classification threshold is the highest cut-off reaching 50% recall in the cross-validated training predictions, so the validation file is used only for final evaluation. Figures 5 and 9 hold numeric predictors at their medians. The spline's four degrees of freedom are a fixed check, not a tuned choice. A seed is set before every random step.
+
+**Validation and debugging.** I checked dimensions at each stage (122 identical columns in both design matrices; 117 for OLS without the genre dummies) and confirmed that no artist spans two folds, no OLS coefficient is aliased, every bootstrap group has an estimate and design-matrix columns match the coefficients behind each band. Warnings stay on; the document knits without any. These checks exposed three problems, which I fixed: blank artist names had been merged into one artist; the uncentred logistic intercept exaggerated the effect of weighting; and bootstrap intervals differed slightly between Windows and Linux because `split()` ordered artists alphabetically, which depends on the locale, so artists are now taken in file order. A `try()` loop located the fold where QDA failed.
+
+# References
+
+Askin, N. and Mauskapf, M. (2017) 'What makes popular culture popular? Product features and optimal differentiation in music', *American Sociological Review*, 82(5), pp. 910–944. Available at: https://doi.org/10.1177/0003122417728662.
+
+Bates, D., Mächler, M., Bolker, B. and Walker, S. (2015) 'Fitting linear mixed-effects models using lme4', *Journal of Statistical Software*, 67(1), pp. 1–48. Available at: https://doi.org/10.18637/jss.v067.i01.
+
+Cameron, A.C. and Miller, D.L. (2015) 'A practitioner's guide to cluster-robust inference', *Journal of Human Resources*, 50(2), pp. 317–372. Available at: https://doi.org/10.3368/jhr.50.2.317.
+
+Cragg, J.G. (1971) 'Some statistical models for limited dependent variables with application to the demand for durable goods', *Econometrica*, 39(5), pp. 829–844. Available at: https://doi.org/10.2307/1909582.
+
+Friedman, J., Tibshirani, R. and Hastie, T. (2010) 'Regularization paths for generalized linear models via coordinate descent', *Journal of Statistical Software*, 33(1), pp. 1–22. Available at: https://doi.org/10.18637/jss.v033.i01.
+
+James, G., Witten, D., Hastie, T. and Tibshirani, R. (2021) *An introduction to statistical learning: with applications in R*. 2nd edn. New York: Springer.
+
+King, G. and Zeng, L. (2001) 'Logistic regression in rare events data', *Political Analysis*, 9(2), pp. 137–163. Available at: https://doi.org/10.1093/oxfordjournals.pan.a004868.
+
+Robin, X., Turck, N., Hainard, A., Tiberti, N., Lisacek, F., Sanchez, J.-C. and Müller, M. (2011) 'pROC: an open-source package for R and S+ to analyze and compare ROC curves', *BMC Bioinformatics*, 12, 77. Available at: https://doi.org/10.1186/1471-2105-12-77.
+
+TidyTuesday (2020) *Spotify songs* [Data set]. Week 4, 21 January. Available at: https://github.com/rfordatascience/tidytuesday/tree/main/data/2020/2020-01-21 (Accessed: 24 November 2026).
+
+Venables, W.N. and Ripley, B.D. (2002) *Modern applied statistics with S*. 4th edn. New York: Springer.
+
+Zeileis, A., Köll, S. and Graham, N. (2020) 'Various versatile variances: an object-oriented implementation of clustered covariances in R', *Journal of Statistical Software*, 95(1), pp. 1–36. Available at: https://doi.org/10.18637/jss.v095.i01.
+
+\newpage
+
+# Appendix: Supplementary Figures and Tables
+
+\setcounter{figure}{0}
+\renewcommand{\thefigure}{A\arabic{figure}}
+\setcounter{table}{0}
+\renewcommand{\thetable}{A\arabic{table}}
+
+```{r tabA1, results = "asis"}
+# Terms kept by the lasso at lambda.min, shown in three column pairs
+coef_min <- as.matrix(coef(cv_lasso, s = "lambda.min"))
+kept_min <- data.frame(Term = rownames(coef_min), Coef = coef_min[, 1])
+kept_min <- kept_min[kept_min$Coef != 0 & kept_min$Term != "(Intercept)", ]
+kept_min$Term <- gsub("playlist_subgenre", "sub: ", kept_min$Term)
+kept_min$Term <- gsub("playlist_genre", "genre: ", kept_min$Term)
+kept_min$Term <- gsub("release_year - 2010", "year - 2010", kept_min$Term)
+kept_min <- kept_min[order(-abs(kept_min$Coef)), ]
+n_rows <- ceiling(nrow(kept_min) / 3)
+kept_min[(nrow(kept_min) + 1):(3 * n_rows), ] <- NA
+three_cols <- cbind(kept_min[1:n_rows, ], kept_min[(n_rows + 1):(2 * n_rows), ],
+                    kept_min[(2 * n_rows + 1):(3 * n_rows), ])
+options(knitr.kable.NA = "")
+print(grid_kable(three_cols, digits = 2, row.names = FALSE, font_size = "\\scriptsize",
+                   col.names = rep(c("Term", "Coef."), 3),
+                   caption = paste("The", sum(!is.na(kept_min$Coef)), "terms kept by the lasso at lambda.min (per-SD coefficients)")))
+```
+
+```{r tabA2}
+# Terms kept by the lasso at lambda.1se (standardised coefficients)
+coef_1se <- as.matrix(coef(cv_lasso, s = "lambda.1se"))
+kept_1se <- data.frame(Term = rownames(coef_1se), Coefficient = coef_1se[, 1])
+kept_1se <- kept_1se[kept_1se$Coefficient != 0 & kept_1se$Term != "(Intercept)", ]
+kept_1se$Term <- gsub("playlist_subgenre|playlist_genre", "", kept_1se$Term)
+kept_1se <- kept_1se[order(kept_1se$Coefficient), ]
+grid_kable(kept_1se, digits = 2, row.names = FALSE,
+             caption = "The 29 terms kept by the lasso at lambda.1se (per-SD coefficients)")
+```
+
+```{r tabA3}
+# Spread of the numeric predictors among hits and other tracks
+spread <- sapply(numeric4, function(v)
+  c(Hits = sd(train[[v]][train$hit == 1]), Others = sd(train[[v]][train$hit == 0])))
+tableA3 <- data.frame(t(spread))
+tableA3$Ratio <- tableA3$Hits / tableA3$Others
+cor_hits   <- cor(train[train$hit == 1, numeric4])
+cor_others <- cor(train[train$hit == 0, numeric4])
+max_cor_gap <- max(abs(cor_hits - cor_others))
+grid_kable(tableA3, digits = 3,
+             col.names = c("SD among hits", "SD among other tracks", "Ratio"),
+             caption = paste0("Spread of numeric predictors by class (training file); class correlations differ by at most ", sprintf("%.2f", max_cor_gap), "."))
+```
+
+```{r tabA4}
+grid_kable(coef_compare[1:14, ], digits = 3,
+             col.names = c("Unweighted", "Weighted", "Change", "Change / SE"),
+             caption = paste0("Logistic coefficients without and with balancing weights (subgenre terms not shown). Change / SE uses the unweighted standard error; largest absolute value over all slopes: ", sprintf("%.2f", max_slope_shift), "."))
+```
+
+```{r figA1, fig.cap = "Hit share by subgenre with 95\\% artist-bootstrap intervals (dashed line: overall share).", fig.width = 6.5, fig.height = 6.5, out.width = "85%"}
+# Hit share by subgenre with artist-level bootstrap intervals
+by_subgenre <- train %>%
+  group_by(playlist_genre, playlist_subgenre) %>%
+  summarise(n = n(), p = mean(hit), .groups = "drop")
+by_subgenre <- merge(by_subgenre, boot_ci[["subgenre"]],
+                     by.x = "playlist_subgenre", by.y = "group")
+
+ggplot(by_subgenre, aes(x = reorder(playlist_subgenre, p), y = p)) +
+  geom_col(fill = "#9ec5f4", width = 0.7) +
+  geom_errorbar(aes(ymin = lower, ymax = upper), width = 0.3, colour = "grey20") +
+  geom_hline(yintercept = mean(train$hit), linetype = "dashed", colour = grey) +
+  facet_grid(playlist_genre ~ ., scales = "free_y", space = "free_y") +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = NULL, y = "Share of hits") +
+  theme_minimal(base_size = 11) +
+  theme(strip.text.y = element_text(angle = 0, face = "bold"),
+        panel.grid.minor = element_blank(), panel.grid.major.y = element_blank())
+```
+
+\newpage
+
+# Appendix: Complete R Code
+
+```{r ref.label = knitr::all_labels(), echo = TRUE, eval = FALSE}
+```
