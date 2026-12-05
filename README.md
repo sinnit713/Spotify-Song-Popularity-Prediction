@@ -3,6 +3,8 @@ An exploratory and predictive analytics project investigating the factors associ
 
 # What Makes a Hit? Analysing and Predicting Spotify Song Popularity
 
+An exploratory and predictive analytics project investigating the factors associated with Spotify song popularity using statistical learning techniques in R.
+
 ## Project Overview
 
 Why do some Spotify tracks become more popular than others? Can audio characteristics, music genres and release year help identify tracks with hit potential?
@@ -36,9 +38,12 @@ The analysis includes audio characteristics such as:
 - Musical genre and subgenre
 - Release year
 
+The original dataset was published as part of the TidyTuesday project on 21 January 2020. The processed training and validation datasets are not included in this public repository. Refer to `data/README.md` for the original source, dataset description and attribution information.
+
 ## Methodology
 
 ### 1. Exploratory Data Analysis
+
 - Data quality assessment and cleaning
 - Popularity comparisons across genres and release periods
 - Audio-feature analysis
@@ -46,6 +51,7 @@ The analysis includes audio characteristics such as:
 - Artist-level bootstrap confidence intervals
 
 ### 2. Regression Modelling
+
 - Multiple linear regression
 - Lasso regression
 - Ridge regression
@@ -53,6 +59,7 @@ The analysis includes audio characteristics such as:
 - Independent validation performance comparison
 
 ### 3. Classification Modelling
+
 - Logistic regression
 - Linear Discriminant Analysis (LDA)
 - Quadratic Discriminant Analysis (QDA)
@@ -61,6 +68,7 @@ The analysis includes audio characteristics such as:
 - Class-weighted logistic regression
 
 ### 4. Further Analysis
+
 - Genre and subgenre contributions
 - Feature-group comparisons
 - Audio-feature interactions
@@ -73,7 +81,7 @@ The analysis includes audio characteristics such as:
 - Artist-level differences matter: approximately 28% of popularity variance is attributed to differences between artists in the random-intercept model.
 - On the full dataset, OLS, Lasso and Ridge achieve very similar validation performance.
 - On smaller training samples, regularised models outperform OLS across the 20 repeated experiments.
-- The logistic classification model achieves a validation ROC-AUC of approximately 0.804.
+- The logistic classification model achieves a validation ROC-AUC of approximately 0.805.
 - Classification performance depends on the decision threshold, particularly because hit tracks represent a relatively small proportion of the dataset.
 
 ## Validation Approach
@@ -98,26 +106,38 @@ The analysis also distinguishes between ranking performance, probability estimat
 spotify-song-popularity-prediction/
 ├── README.md
 ├── data/
-│   ├── spotify_train.csv
-│   ├── spotify_validation.csv
 │   └── README.md
 ├── scripts/
-│   ├── spotify_analysis.R
-│   └── README.md
+│   ├── README.md
+│   └── spotify_analysis_github.R
 ├── analysis/
+│   ├── README.md
 │   └── spotify_song_popularity.Rmd
 └── results/
-    ├── figures/
-    └── README.md
+    ├── README.md
+    └── figures/
+        ├── README.md
+        ├── 01_popularity_by_genre.png
+        ├── 02_hit_share_audio_features.png
+        ├── 05_predictor_group_contribution.png
+        └── 06_classification_performance.png
 ```
 
 ## Reproducibility
 
-The project includes the analytical source code and separate training and validation datasets.
+The repository includes the analytical R script, R Markdown report, project documentation and selected analytical figures.
 
-The R analysis script and R Markdown file provide the code used to perform the data preparation, exploratory analysis, statistical modelling and model evaluation.
+The original training and validation datasets are not redistributed in this repository. Refer to `data/README.md` for dataset provenance and attribution.
 
-Further instructions for installing dependencies and reproducing the analysis will be provided within the relevant repository folders.
+To reproduce the analysis locally:
+
+1. Obtain the required training and validation datasets from their original source, subject to applicable usage terms.
+2. Place them in the project's `data/` directory using the filenames `spotify_train.csv` and `spotify_validation.csv`.
+3. Open the project root directory in RStudio.
+4. Install the required R packages listed in the analysis script.
+5. Run `scripts/spotify_analysis_github.R` or knit `analysis/spotify_song_popularity.Rmd`.
+
+The R Markdown report uses the project root as its working directory, allowing the relative data paths to resolve correctly.
 
 ## Scope and Limitations
 
